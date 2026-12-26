@@ -25,6 +25,19 @@ echo $level(0, 5, 0), " ", $level(-3, 5, 0), " ", $level(-3, 5, 2), " ", $level(
 $apply([[0, 5, 0, 0]]);
 var_dump(trim(implode("", $world), "\x00")); // dark again
 
+// Referenced words string reassigned by next loader call must not cause UAF, and duplicate nodes use last-write-wins.
+$words = str_repeat("\x00", 512);
+$refLoader = function(int $x, int $y, int $z) use (&$words) : ?array{
+	if($y !== 0){
+		return null;
+	}
+	$words = str_repeat(chr(($x & 1) ? 0 : 0), 512);
+	$ref = &$words;
+	return [str_repeat("\x00", 2048), 1, &$ref, [0, 1]];
+};
+[, $refChanges] = chunklight_propagate([[0, 5, 0, 15], [0, 5, 0, 5]], [0 => 1, 1 => 15], $refLoader);
+var_dump(count($refChanges) === 4);
+
 foreach([
 	[[[0, 0, 0, 16]], $load],
 	[[[0, 0, 0]], $load],
@@ -48,6 +61,7 @@ int(4)
 bool(true)
 int(4)
 string(0) ""
+bool(true)
 ValueError: Light level must be between 0 and 15
 ValueError: Light nodes must contain x, y, z and a light level
 ValueError: Light nodes must be arrays

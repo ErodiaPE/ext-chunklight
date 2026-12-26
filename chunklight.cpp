@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -39,9 +40,16 @@ inline int blockIndex(int x, int y, int z) {
 	return ((x & 15) << 8) | ((z & 15) << 4) | (y & 15);
 }
 
-int lookup(HashTable *map, uint32_t state, int fallback) {
+int lookup(HashTable *map, uint32_t state, int fallback, int minVal = 0, int maxVal = 15) {
 	zval *value = zend_hash_index_find_deref(map, state);
-	return value != nullptr && Z_TYPE_P(value) != IS_NULL ? static_cast<int>(zval_get_long(value)) : fallback;
+	if (value == nullptr || Z_TYPE_P(value) == IS_NULL) {
+		return fallback;
+	}
+	const zend_long raw = zval_get_long(value);
+	if (EG(exception) != nullptr) {
+		throw PhpException();
+	}
+	return static_cast<int>(std::clamp<zend_long>(raw, minVal, maxVal));
 }
 
 // Read-only view of a PalettedBlockArray: 32-bit words, no block crosses a word boundary.
@@ -114,9 +122,14 @@ public:
 	explicit Propagation(Loader loader) : loader(std::move(loader)) {}
 
 	Section *section(int cx, int cy, int cz) {
+		if (hasLast && cx == lastCx && cy == lastCy && cz == lastCz) {
+			return lastSection;
+		}
 		const auto key = std::make_tuple(cx, cy, cz);
 		const auto found = sections.find(key);
 		if (found != sections.end()) {
+			hasLast = true;
+			lastCx = cx; lastCy = cy; lastCz = cz; lastSection = found->second;
 			return found->second;
 		}
 		Section *loaded = loader(cx, cy, cz);
@@ -126,6 +139,8 @@ public:
 			loaded->cz = cz;
 		}
 		sections.emplace(key, loaded);
+		hasLast = true;
+		lastCx = cx; lastCy = cy; lastCz = cz; lastSection = loaded;
 		return loaded;
 	}
 
@@ -215,6 +230,9 @@ private:
 	std::map<std::tuple<int, int, int>, Section *> sections;
 	std::deque<Node> removalQueue;
 	std::deque<Node> spreadQueue;
+	bool hasLast = false;
+	int lastCx = 0, lastCy = 0, lastCz = 0;
+	Section *lastSection = nullptr;
 
 	Section *step(const Node &node, int side, int &index) {
 		static constexpr int SHIFTS[6] = {0, 0, 4, 4, 8, 8};
@@ -288,8 +306,13 @@ bool readTerrain(Reader &in, std::vector<Terrain> &sections, int minSection) {
 			const uint32_t paletteBytes = in.bigEndianInt();
 			const char *palette = in.bytes(paletteBytes);
 			if (layer == 0 && section.hasLayers) {
+				if ((paletteBytes & 3u) != 0) {
+					throw std::invalid_argument("Invalid palette size");
+				}
 				section.blocks.palette.resize(paletteBytes / 4);
-				std::memcpy(section.blocks.palette.data(), palette, section.blocks.palette.size() * 4);
+				if (!section.blocks.palette.empty()) {
+					std::memcpy(section.blocks.palette.data(), palette, section.blocks.palette.size() * 4);
+				}
 				section.blocks.init(words, bits);
 			}
 		}
@@ -448,13 +471,17 @@ private:
 
 // A section of a live world, copied on first use.
 struct LiveSection {
-	zval source;
+	zend_string *words = nullptr;
 	Blocks blocks;
 	std::vector<int> filters;
 	Section section;
 
-	LiveSection() { ZVAL_UNDEF(&source); }
-	~LiveSection() { zval_ptr_dtor(&source); }
+	LiveSection() = default;
+	~LiveSection() {
+		if (words != nullptr) {
+			zend_string_release(words);
+		}
+	}
 	LiveSection(const LiveSection &) = delete;
 	LiveSection &operator=(const LiveSection &) = delete;
 };
@@ -467,22 +494,26 @@ zval *field(HashTable *fields, zend_ulong index, zend_uchar type) {
 	return value;
 }
 
-void readLiveSection(LiveSection &live, HashTable *lightFilters) {
-	HashTable *fields = Z_ARRVAL(live.source);
+void readLiveSection(LiveSection &live, HashTable *fields, HashTable *lightFilters) {
 	zval *light = field(fields, 0, IS_STRING);
 	const zend_long bits = Z_LVAL_P(field(fields, 1, IS_LONG));
 	zval *words = field(fields, 2, IS_STRING);
 	zval *palette = field(fields, 3, IS_ARRAY);
-	if (Z_STRLEN_P(light) != LIGHT_BYTES || bits < 0 || bits > 16 || Z_STRLEN_P(words) != Blocks::wordBytes(static_cast<unsigned>(bits))) {
+	if (Z_STRLEN_P(light) != LIGHT_BYTES || bits < 0 || Z_STRLEN_P(words) != Blocks::wordBytes(static_cast<unsigned>(bits))) {
 		throw std::invalid_argument("The section loader returned invalid data");
 	}
 	std::memcpy(live.section.light.data(), Z_STRVAL_P(light), LIGHT_BYTES);
 	zval *entry;
 	ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(palette), entry) {
-		live.blocks.palette.push_back(static_cast<uint32_t>(zval_get_long(entry)));
+		const zend_long stateVal = zval_get_long(entry);
+		if (EG(exception) != nullptr) {
+			throw PhpException();
+		}
+		live.blocks.palette.push_back(static_cast<uint32_t>(stateVal));
 		live.filters.push_back(lookup(lightFilters, live.blocks.palette.back(), 1));
 	} ZEND_HASH_FOREACH_END();
-	live.blocks.init(Z_STRVAL_P(words), static_cast<unsigned>(bits));
+	live.words = zend_string_copy(Z_STR_P(words));
+	live.blocks.init(ZSTR_VAL(live.words), static_cast<unsigned>(bits));
 	live.section.blocks = &live.blocks;
 	live.section.filters = &live.filters;
 }
@@ -534,6 +565,8 @@ PHP_FUNCTION(chunklight_calculate) {
 		add_next_index_stringl(return_value, reinterpret_cast<const char *>(heights.data()), sizeof(heights));
 		add_next_index_stringl(return_value, sky.data(), sky.size());
 		add_next_index_stringl(return_value, block.data(), block.size());
+	} catch (const PhpException &) {
+		RETURN_THROWS();
 	} catch (const std::exception &e) {
 		zend_value_error("%s", e.what());
 		RETURN_THROWS();
@@ -558,28 +591,40 @@ PHP_FUNCTION(chunklight_propagate) {
 	try {
 		std::vector<std::unique_ptr<LiveSection>> loaded;
 		Propagation propagation([&](int cx, int cy, int cz) -> Section * {
-			auto live = std::make_unique<LiveSection>();
+			struct ZvalGuard {
+				zval value;
+				ZvalGuard() { ZVAL_UNDEF(&value); }
+				~ZvalGuard() { zval_ptr_dtor(&value); }
+			} source;
 			zval args[3];
 			ZVAL_LONG(&args[0], cx);
 			ZVAL_LONG(&args[1], cy);
 			ZVAL_LONG(&args[2], cz);
 			fci.params = args;
 			fci.param_count = 3;
-			fci.retval = &live->source;
+			fci.retval = &source.value;
 			if (zend_call_function(&fci, &fcc) != SUCCESS || EG(exception) != nullptr) {
 				throw PhpException();
 			}
-			if (Z_TYPE(live->source) == IS_NULL) {
+			zval *resolved = &source.value;
+			ZVAL_DEREF(resolved);
+			if (Z_TYPE_P(resolved) == IS_NULL) {
 				return nullptr;
 			}
-			if (Z_TYPE(live->source) != IS_ARRAY) {
+			if (Z_TYPE_P(resolved) != IS_ARRAY) {
 				throw std::invalid_argument("The section loader must return an array or null");
 			}
-			readLiveSection(*live, filters);
+			auto live = std::make_unique<LiveSection>();
+			readLiveSection(*live, Z_ARRVAL_P(resolved), filters);
 			loaded.push_back(std::move(live));
 			return &loaded.back()->section;
 		});
 
+		struct PendingNode { int x, y, z, level; };
+		std::vector<PendingNode> pending;
+		std::map<std::tuple<int, int, int>, size_t> seenNodes;
+		constexpr zend_long MIN_COORD = static_cast<zend_long>(INT_MIN) + 32;
+		constexpr zend_long MAX_COORD = static_cast<zend_long>(INT_MAX) - 32;
 		zval *node;
 		ZEND_HASH_FOREACH_VAL(nodes, node) {
 			ZVAL_DEREF(node);
@@ -594,11 +639,28 @@ PHP_FUNCTION(chunklight_propagate) {
 				}
 				values[i] = Z_LVAL_P(value);
 			}
+			if (values[0] < MIN_COORD || values[0] > MAX_COORD ||
+				values[1] < MIN_COORD || values[1] > MAX_COORD ||
+				values[2] < MIN_COORD || values[2] > MAX_COORD) {
+				throw std::invalid_argument("Light node coordinates are out of range");
+			}
 			if (values[3] < 0 || values[3] > 15) {
 				throw std::invalid_argument("Light level must be between 0 and 15");
 			}
-			propagation.setLight(static_cast<int>(values[0]), static_cast<int>(values[1]), static_cast<int>(values[2]), static_cast<int>(values[3]));
+			const int nx = static_cast<int>(values[0]);
+			const int ny = static_cast<int>(values[1]);
+			const int nz = static_cast<int>(values[2]);
+			const int nl = static_cast<int>(values[3]);
+			const auto [it, inserted] = seenNodes.emplace(std::make_tuple(nx, ny, nz), pending.size());
+			if (inserted) {
+				pending.push_back({nx, ny, nz, nl});
+			} else {
+				pending[it->second].level = nl;
+			}
 		} ZEND_HASH_FOREACH_END();
+		for (const PendingNode &entry : pending) {
+			propagation.setLight(entry.x, entry.y, entry.z, entry.level);
+		}
 		const zend_long touched = propagation.run();
 
 		array_init_size(return_value, 2);
@@ -619,6 +681,9 @@ PHP_FUNCTION(chunklight_propagate) {
 		}
 		add_next_index_zval(return_value, &changes);
 	} catch (const PhpException &) {
+		if (EG(exception) == nullptr) {
+			zend_throw_error(nullptr, "Failed to invoke section loader");
+		}
 		RETURN_THROWS();
 	} catch (const std::exception &e) {
 		zend_value_error("%s", e.what());
