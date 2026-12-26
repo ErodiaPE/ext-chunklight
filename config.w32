@@ -1,0 +1,5 @@
+ARG_ENABLE("chunklight", "Enable chunklight support", "no");
+
+if (PHP_CHUNKLIGHT != "no") {
+	EXTENSION("chunklight", "chunklight.cpp", PHP_CHUNKLIGHT_SHARED, "/std:c++17 /permissive- /EHsc");
+}
