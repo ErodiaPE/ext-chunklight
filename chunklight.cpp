@@ -288,7 +288,7 @@ struct Terrain {
 
 // Reads pocketmine\world\format\io\FastChunkSerializer data. Returns false if sections are missing or out of order.
 bool readTerrain(Reader &in, std::vector<Terrain> &sections, int minSection) {
-	in.byte(); // flags
+	in.byte();
 	if (in.byte() != sections.size()) {
 		return false;
 	}
@@ -442,7 +442,8 @@ private:
 		std::vector<std::vector<uint8_t>> blocking(terrain.size());
 		for (size_t i = 0; i < terrain.size(); ++i) {
 			for (const uint32_t state : terrain[i].blocks.palette) {
-				blocking[i].push_back(zend_hash_index_find(blockers, state) != nullptr ? 1 : 0);
+				zval *blocker = zend_hash_index_find_deref(blockers, state);
+				blocking[i].push_back(blocker != nullptr && Z_TYPE_P(blocker) != IS_NULL ? 1 : 0);
 			}
 		}
 		for (int z = 0; z < 16; ++z) {
@@ -453,7 +454,7 @@ private:
 					const size_t i = (y >> 4) - minSection;
 					const Terrain &section = terrain[i];
 					if (!started && !section.hasLayers) {
-						y &= ~15; // skip the rest of this section
+						y &= ~15;
 						continue;
 					}
 					const size_t offset = section.blocks.offset(blockIndex(x, y, z));
@@ -469,7 +470,6 @@ private:
 	}
 };
 
-// A section of a live world, copied on first use.
 struct LiveSection {
 	zend_string *words = nullptr;
 	Blocks blocks;
@@ -499,7 +499,7 @@ void readLiveSection(LiveSection &live, HashTable *fields, HashTable *lightFilte
 	const zend_long bits = Z_LVAL_P(field(fields, 1, IS_LONG));
 	zval *words = field(fields, 2, IS_STRING);
 	zval *palette = field(fields, 3, IS_ARRAY);
-	if (Z_STRLEN_P(light) != LIGHT_BYTES || bits < 0 || Z_STRLEN_P(words) != Blocks::wordBytes(static_cast<unsigned>(bits))) {
+	if (Z_STRLEN_P(light) != LIGHT_BYTES || bits < 0 || bits > 16 || Z_STRLEN_P(words) != Blocks::wordBytes(static_cast<unsigned>(bits))) {
 		throw std::invalid_argument("The section loader returned invalid data");
 	}
 	std::memcpy(live.section.light.data(), Z_STRVAL_P(light), LIGHT_BYTES);
